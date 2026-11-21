@@ -35,7 +35,7 @@ started job is not preempted, so keep `max_tokens` and run caps modest.
 ## Install
 
 ```sh
-git clone <this repo> ~/codasaur-queue
+git clone https://github.com/funkasaur/codasaur-queue.git ~/codasaur-queue
 mkdir -p ~/.local/bin ~/.config/codasaur-queue ~/.config/systemd/user
 ln -s ~/codasaur-queue/codasaur_queue.py ~/.local/bin/codasaur-queue
 ln -s ~/codasaur-queue/codasaur_queue.py ~/.local/bin/cdq    # short alias
@@ -64,11 +64,18 @@ cdq cancel <id>           # pending: cancelled at once; running: the stream is c
 cdq tail running          # follow the running job (or `tail <id>`); Ctrl-C detaches
 cdq stats --hours 24      # counts, queue wait and run time percentiles, budget used, current hold
 cdq metrics --out /var/lib/node_exporter/textfile_collector/cdq.prom   # Prometheus textfile
+cdq prune --older-than 30 # delete terminal jobs and completed runs older than 30 days
 ```
 
 `--file` (or stdin) takes an OpenAI-style chat request body: `messages` plus any extra fields
 (`temperature`, `chat_template_kwargs`, `model`, ...), which are passed through. `topic` and `max_run_s`
 in that body are read as job settings, not sent to the server.
+`--max-tokens` overrides a request body's `max_tokens`. If both are omitted, the default is 4096.
+All values are subject to `CDQ_MAX_TOKENS_CAP`.
+
+Pruning uses the completion time and requires a positive whole number of days. For legacy terminal jobs
+without a completion time it uses creation time. Pending and running jobs and unfinished runs are kept.
+History and metrics reflect the remaining rows, and dedupe keys from deleted jobs can be reused.
 
 From Python (put the repo on `sys.path`):
 
@@ -97,7 +104,8 @@ any client the same `CDQ_DB`.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CDQ_MODEL` | (required) | llama-swap model name background jobs run on |
-| `CDQ_SWAP` | `http://127.0.0.1:8080` | llama-swap base URL |
+| `CDQ_SWAP` | `http://127.0.0.1:8080` | llama-swap HTTP or HTTPS base URL |
+| `CDQ_API_KEY` | (off) | bearer token for llama-swap discovery, slot checks, and chat requests |
 | `CDQ_DB` | `~/.local/share/codasaur-queue/queue.db` | SQLite database |
 | `CDQ_BUDGET_S` | `1200` | generation seconds per rolling hour |
 | `CDQ_LOW_PRIORITY` / `CDQ_LOW_SHARE` | `6` / `0.75` | jobs at or above this priority get this share of the budget |
@@ -167,6 +175,27 @@ counts).
 `cdq metrics` prints `cdq_jobs{status}`, `cdq_jobs_capped_total{kind}`, `cdq_budget_used_seconds`,
 `cdq_budget_seconds` and `cdq_hold{hold}`. Run it from cron or a timer with `--out` into
 node-exporter's textfile directory (the write is atomic).
+
+For a user timer, save the following as `~/.config/systemd/user/codasaur-queue-metrics.service`.
+Set `CDQ_DB` to the same database the worker uses and give the service user write access to the collector directory.
+
+```ini
+[Service]
+Type=oneshot
+Environment=CDQ_DB=%h/.local/share/codasaur-queue/queue.db
+ExecStart=%h/.local/bin/cdq metrics --out /var/lib/node_exporter/textfile_collector/cdq.prom
+```
+
+Save this as `~/.config/systemd/user/codasaur-queue-metrics.timer` and run
+`systemctl --user daemon-reload` followed by `systemctl --user enable --now codasaur-queue-metrics.timer`.
+
+```ini
+[Timer]
+OnCalendar=minutely
+
+[Install]
+WantedBy=timers.target
+```
 
 ## Example: digest a big log
 

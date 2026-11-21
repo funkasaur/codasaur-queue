@@ -6,9 +6,9 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import codasaur_queue as cdq
 
@@ -92,6 +92,70 @@ class QueueTests(unittest.TestCase):
                                          HEAT_SOURCE="textfile", GPU_COUNT=2,
                                          UPS_SELECTOR='ups_status{instance="ups1"}'))
         self.enterContext(patch.object(cdq, "gate", return_value=None))
+
+    def test_https_chat_and_discovery_send_bearer_auth(self):
+        stream = FakeStream([ANSWER])
+        stream.request = Mock()
+        with (patch.multiple(cdq, SWAP="https://swap.example.test/router/", SWAP_API_KEY="example-key"),
+              patch.object(cdq.http.client, "HTTPSConnection", return_value=stream) as https,
+              patch.object(cdq.urllib.request, "urlopen", return_value=io.BytesIO(b"[]")) as urlopen,
+              closing(cdq.db()) as c):
+            jid = cdq.submit([])
+            self.assertTrue(cdq.work_one(c, self.logs.append, clock=self.clock.time,
+                                         monotonic=self.clock.monotonic))
+            self.assertEqual(cdq.get(jid)["status"], "done")
+            https.assert_called_once_with("swap.example.test", 443, timeout=2)
+            self.assertEqual(stream.request.call_args.args, ("POST", "/router/v1/chat/completions"))
+            self.assertEqual(stream.request.call_args.kwargs["headers"]["Authorization"], "Bearer example-key")
+            cdq._http_json("/running")
+            request = urlopen.call_args.args[0]
+            self.assertEqual(request.full_url, "https://swap.example.test/router/running")
+            self.assertEqual(request.get_header("Authorization"), "Bearer example-key")
+
+    def test_submit_file_token_limit_and_cli_override(self):
+        request = self.root / "request.json"
+        request.write_text(json.dumps({"messages": [], "max_tokens": 512}))
+        for extra, expected in (([], 512), (["--max-tokens", "128"], 128)):
+            with (patch.object(cdq.sys, "argv", ["cdq", "submit", "--file", str(request), *extra]),
+                  redirect_stdout(io.StringIO()) as output):
+                cdq.main()
+            self.assertEqual(json.loads(cdq.get(output.getvalue().strip())["request"])["max_tokens"], expected)
+
+    def test_disabled_sensors_clear_stale_hold_at_startup(self):
+        with closing(cdq.db()) as c:
+            c.execute("INSERT INTO worker_state VALUES(1, 1200, 1200, 'ups', 9000, 1, 1)")
+            limits = cdq.QueueLimits(c, self.logs.append, clock=self.clock.time,
+                                     monotonic=self.clock.monotonic, heat_on=False, ups_on=False)
+            limits.sample(c)
+            self.assertEqual(self.logs, ["queue hold: none"])
+            self.assertIsNone(cdq.worker_state(c)["hold_since"])
+            self.assertIsNone(limits.stop_reason)
+
+    def test_prune_keeps_active_rows_and_recent_completions(self):
+        old, recent, pending, active = [cdq.submit([]) for _ in range(4)]
+        past = self.clock.now - 2 * 86400
+        with closing(cdq.db()) as c:
+            c.execute("UPDATE jobs SET created=?", (past,))
+            c.executemany("UPDATE jobs SET status='done', finished=? WHERE id=?",
+                          [(past, old), (self.clock.now, recent)])
+            c.execute("UPDATE jobs SET status='running' WHERE id=?", (active,))
+            c.executemany("INSERT INTO runs VALUES (?, 1, ?, ?, 'done')",
+                          [(old, past, past), (recent, past, self.clock.now), (active, past, None)])
+            with (patch.object(cdq.sys, "argv", ["cdq", "prune", "--older-than", "1"]),
+                  redirect_stdout(io.StringIO()) as output):
+                cdq.main()
+            self.assertEqual(json.loads(output.getvalue()), {"jobs": 1, "runs": 1})
+            self.assertEqual({row["id"] for row in c.execute("SELECT id FROM jobs")}, {recent, pending, active})
+            self.assertEqual({row["job_id"] for row in c.execute("SELECT job_id FROM runs")}, {recent, active})
+
+    def test_stats_and_list_close_their_connections(self):
+        for args in (["stats"], ["list"]):
+            c = cdq.db()
+            with (patch.object(cdq, "db", return_value=c), patch.object(cdq.sys, "argv", ["cdq", *args]),
+                  redirect_stdout(io.StringIO())):
+                cdq.main()
+            with self.assertRaises(sqlite3.ProgrammingError):
+                c.execute("SELECT 1")
 
     def setup_limits(self, c):
         limits = cdq.QueueLimits(c, self.logs.append, clock=self.clock.time,

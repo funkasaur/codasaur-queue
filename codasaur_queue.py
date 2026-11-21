@@ -24,7 +24,7 @@ queued; the idle gate is what keeps background work out of their way. Limits of 
 
 Library:  import cdq; jid = cdq.submit(messages, kind="digest", max_run_s=1200); job = cdq.wait(jid, timeout=None)
 CLI:      cdq submit --kind test --max-run-min 20 --prompt "Say hi" --wait
-          cdq list | get <id> | cancel <id> | tail <id|running> | stats | metrics | worker
+          cdq list | get <id> | cancel <id> | tail <id|running> | stats | metrics | prune | worker
 Config:   environment variables, see README.md (CDQ_MODEL is required).
 """
 import argparse
@@ -54,6 +54,7 @@ def _values(name, default):
 
 
 SWAP = os.environ.get("CDQ_SWAP", "http://127.0.0.1:8080")            # llama-swap base URL
+SWAP_API_KEY = os.environ.get("CDQ_API_KEY", "")
 MAIN_MODEL = os.environ.get("CDQ_MODEL", "")                          # llama-swap model name; required
 DB_PATH = os.path.expanduser(os.environ.get("CDQ_DB", "~/.local/share/codasaur-queue/queue.db"))
 BUDGET_S = int(os.environ.get("CDQ_BUDGET_S", "1200"))      # generation seconds per rolling hour
@@ -316,14 +317,14 @@ class QueueLimits:
         self.heat_on = HEAT_SOURCE != "off" if heat_on is None else heat_on
         self.ups_on = bool(UPS_SELECTOR) if ups_on is None else ups_on
         previous = worker_state(c)
-        self.heat_held = bool(previous and previous["heat_held"])
-        self.ups_held = bool(previous and previous["ups_held"])
+        self.heat_held = bool(self.heat_on and previous and previous["heat_held"])
+        self.ups_held = bool(self.ups_on and previous and previous["ups_held"])
         self.cool_since = self.online_since = None
         self.last_ups = None
         self.faults = None
         self.stop_reason = None
         self.published = None
-        self.publish(c, "sensor")
+        self.publish(c, "sensor" if self.heat_on or self.ups_on else "none")
 
     def publish(self, c, hold):
         state = (hold, self.heat_held, self.ups_held)
@@ -404,16 +405,22 @@ class QueueLimits:
 
     def run(self, done):
         with closing(db()) as c:
-            while not done.is_set():
+            while not done.wait(SENSOR_POLL_S):
                 try:
                     self.sample(c)
                 except sqlite3.Error as exc:
                     self.log(f"sensor state: {exc}")
-                done.wait(SENSOR_POLL_S)
+
+
+def _swap_headers():
+    return {"Authorization": f"Bearer {SWAP_API_KEY}"} if SWAP_API_KEY else {}
 
 
 def _http_json(path, timeout=10):
-    with urllib.request.urlopen(SWAP + path, timeout=timeout) as r:
+    request = urllib.request.Request(SWAP.rstrip("/") + path)
+    for name, value in _swap_headers().items():
+        request.add_unredirected_header(name, value)
+    with urllib.request.urlopen(request, timeout=timeout) as r:
         return json.load(r)
 
 
@@ -583,7 +590,8 @@ def run_request(job, body, live, started, run_id, limits, clock, tick):
     """Stream one chat completion, interrupting even a silent stream when the watcher stops it."""
     body = dict(body, stream=True, stream_options={"include_usage": True})
     url = urllib.parse.urlsplit(SWAP)
-    conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=min(2, job["max_run_s"]))
+    connection, port = (http.client.HTTPSConnection, 443) if url.scheme == "https" else (http.client.HTTPConnection, 80)
+    conn = connection(url.hostname, url.port or port, timeout=min(2, job["max_run_s"]))
     content, reasoning, usage, timings = [], [], None, None
     stopped = {}
     done = threading.Event()
@@ -629,7 +637,7 @@ def run_request(job, body, live, started, run_id, limits, clock, tick):
             stream_socket.settimeout(READ_TIMEOUT_S)
         watcher.start()
         conn.request("POST", (url.path.rstrip("/") or "") + "/v1/chat/completions", body=json.dumps(body),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", **_swap_headers()})
         r = conn.getresponse()
         if r.status != 200:
             raise RuntimeError(f"HTTP {r.status}: {r.read(500).decode('utf-8', 'replace')}")
@@ -780,6 +788,7 @@ def worker():
         n = c.execute("UPDATE jobs SET status='pending', error='worker restarted mid-run' WHERE status='running'").rowcount
         c.execute("UPDATE runs SET finished=started, outcome='worker restart' WHERE finished IS NULL")
     limits = QueueLimits(c, log)
+    limits.sample(c)
     done = threading.Event()
     threading.Thread(target=limits.run, args=(done,), daemon=True, name="cdq-sensors").start()
     path = os.environ.get("CDQ_LIVE_FILE")
@@ -889,26 +898,40 @@ def recent_jobs(c, limit=20):
 
 
 def stats(hours=24):
-    c = db()
-    since = time.time() - hours * 3600
-    by = {r["status"]: r["n"] for r in c.execute(
-        "SELECT status, COUNT(*) n FROM jobs WHERE created >= ? OR status IN ('pending','running') GROUP BY status",
-        (since,))}
-    waits = sorted(r["w"] for r in c.execute(
-        "SELECT started - created w FROM jobs WHERE started IS NOT NULL AND created >= ?", (since,)))
-    runs = sorted(r["run_s"] for r in c.execute(
-        "SELECT run_s FROM jobs WHERE status='done' AND created >= ?", (since,)))
-    oldest = c.execute("SELECT MIN(created) m FROM jobs WHERE status='pending'").fetchone()["m"]
-    outcomes = {r["outcome"]: r["n"] for r in c.execute(
-        "SELECT outcome, COUNT(*) n FROM runs WHERE started >= ? AND outcome IS NOT NULL GROUP BY outcome", (since,))}
+    with closing(db()) as c:
+        since = time.time() - hours * 3600
+        by = {r["status"]: r["n"] for r in c.execute(
+            "SELECT status, COUNT(*) n FROM jobs WHERE created >= ? OR status IN ('pending','running') GROUP BY status",
+            (since,))}
+        waits = sorted(r["w"] for r in c.execute(
+            "SELECT started - created w FROM jobs WHERE started IS NOT NULL AND created >= ?", (since,)))
+        runs = sorted(r["run_s"] for r in c.execute(
+            "SELECT run_s FROM jobs WHERE status='done' AND created >= ?", (since,)))
+        oldest = c.execute("SELECT MIN(created) m FROM jobs WHERE status='pending'").fetchone()["m"]
+        outcomes = {r["outcome"]: r["n"] for r in c.execute(
+            "SELECT outcome, COUNT(*) n FROM runs WHERE started >= ? AND outcome IS NOT NULL GROUP BY outcome", (since,))}
+        status = queue_status(c)
 
     def pct(xs, p):
         return round(xs[min(len(xs) - 1, int(p * len(xs)))], 1) if xs else None
     return {"hours": hours, "by_status": by, "run_outcomes": outcomes,
             "queue_wait_s": {"p50": pct(waits, .5), "p95": pct(waits, .95)},
             "run_s": {"p50": pct(runs, .5), "p95": pct(runs, .95), "total": round(sum(runs), 1)},
-            **queue_status(c),
+            **status,
             "oldest_pending_age_s": round(time.time() - oldest, 1) if oldest else None}
+
+
+def prune(older_than):
+    if not isinstance(older_than, int) or older_than < 1:
+        raise ValueError("--older-than must be a positive whole number of days")
+    cutoff = time.time() - older_than * 86400
+    conditions = f"status IN ({','.join('?' for _ in TERMINAL)}) AND COALESCE(finished, created) < ?"
+    params = (*TERMINAL, cutoff)
+    with closing(db()) as c, write_transaction(c):
+        c.execute(f"DELETE FROM live WHERE job_id IN (SELECT id FROM jobs WHERE {conditions})", params)
+        jobs = c.execute(f"DELETE FROM jobs WHERE {conditions}", params).rowcount
+        runs = c.execute("DELETE FROM runs WHERE finished < ?", (cutoff,)).rowcount
+    return {"jobs": jobs, "runs": runs}
 
 
 def _label(value):
@@ -948,7 +971,7 @@ def main():
     s.add_argument("--priority", type=int, default=5)
     s.add_argument("--deadline-min", type=float, default=60)
     s.add_argument("--max-run-min", type=float, help="per-attempt runtime cap in minutes")
-    s.add_argument("--max-tokens", type=int, default=4096)
+    s.add_argument("--max-tokens", type=int)
     s.add_argument("--attempts", type=int, default=3)
     s.add_argument("--dedupe")
     s.add_argument("--prompt")
@@ -961,6 +984,8 @@ def main():
     lp.add_argument("-n", type=int, default=20)
     sp = sub.add_parser("stats")
     sp.add_argument("--hours", type=float, default=24)
+    pp = sub.add_parser("prune", help="delete old terminal jobs and completed runs")
+    pp.add_argument("--older-than", type=int, metavar="DAYS", required=True)
     mp = sub.add_parser("metrics", help="print Prometheus metrics (or write them atomically with --out)")
     mp.add_argument("--out")
     sub.add_parser("worker")
@@ -974,17 +999,21 @@ def main():
                    [{"role": "user", "content": a.prompt}]
             extra = {}
         else:
-            body = json.load(open(a.file) if a.file else sys.stdin)
-            msgs = body.pop("messages")
-            body.pop("max_tokens", None)
-            extra = body
+            if a.file:
+                with open(a.file, encoding="utf-8") as source:
+                    extra = json.load(source)
+            else:
+                extra = json.load(sys.stdin)
+            msgs = extra.pop("messages")
+        max_tokens = extra.pop("max_tokens", 4096)
         topic = extra.pop("topic", None)
         max_run_s = extra.pop("max_run_s", None)
         if a.max_run_min is not None:
             max_run_s = a.max_run_min * 60
         jid = submit(msgs, kind=a.kind, topic=a.topic if a.topic is not None else topic,
                      priority=a.priority, deadline_s=a.deadline_min * 60,
-                     max_tokens=a.max_tokens, max_attempts=a.attempts, dedupe_key=a.dedupe, max_run_s=max_run_s, **extra)
+                     max_tokens=max_tokens if a.max_tokens is None else a.max_tokens,
+                     max_attempts=a.attempts, dedupe_key=a.dedupe, max_run_s=max_run_s, **extra)
         if not a.wait:
             print(jid)
             return
@@ -1010,12 +1039,18 @@ def main():
         except sqlite3.Error as exc:
             sys.exit(f"cannot read queue: {exc}")
     elif a.cmd == "list":
-        for r in db().execute("SELECT id, kind, priority, status, attempts, created, run_s, error FROM jobs "
-                              "ORDER BY created DESC LIMIT ?", (a.n,)):
-            print(f"{r['id']}  {time.strftime('%m-%d %H:%M', time.localtime(r['created']))}  {r['kind']:<16} "
-                  f"p{r['priority']} {r['status']:<9} a{r['attempts']} {r['run_s']:6.0f}s  {r['error'] or ''}")
+        with closing(db()) as c:
+            for r in c.execute("SELECT id, kind, priority, status, attempts, created, run_s, error FROM jobs "
+                               "ORDER BY created DESC LIMIT ?", (a.n,)):
+                print(f"{r['id']}  {time.strftime('%m-%d %H:%M', time.localtime(r['created']))}  {r['kind']:<16} "
+                      f"p{r['priority']} {r['status']:<9} a{r['attempts']} {r['run_s']:6.0f}s  {r['error'] or ''}")
     elif a.cmd == "stats":
         print(json.dumps(stats(a.hours), indent=1))
+    elif a.cmd == "prune":
+        try:
+            print(json.dumps(prune(a.older_than)))
+        except ValueError as exc:
+            pp.error(str(exc))
     elif a.cmd == "metrics":
         text = metrics()
         if not a.out:
