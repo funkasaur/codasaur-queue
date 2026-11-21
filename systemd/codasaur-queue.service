@@ -1,0 +1,14 @@
+[Unit]
+Description=codasaur-queue: bounded background queue for a single-slot llama-swap server
+After=network-online.target
+
+[Service]
+# Settings: see README.md. CDQ_MODEL is required.
+EnvironmentFile=%h/.config/codasaur-queue/env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/.local/bin/cdq worker
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
