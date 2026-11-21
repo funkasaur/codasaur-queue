@@ -1,8 +1,19 @@
-# codasaur-queue
+<h1 align="center">codasaur-queue</h1>
+
+<p align="center">Run background jobs in otherwise idle inference slots.</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/funkasaur/codasaur-queue"></a>
+  <a href="https://github.com/funkasaur/codasaur-queue/commits/"><img alt="Last commit" src="https://img.shields.io/github/last-commit/funkasaur/codasaur-queue"></a>
+</p>
+
+## Overview
 
 A small job queue for background LLM work on an inference server that runs one model at a time.
 It works with any model served by [llama-swap](https://github.com/mostlygeek/llama-swap), with llama.cpp's
 `llama-server` (or a fork of it) as the backend. The model is a setting; nothing in the queue is tied to one model family.
+
+## Features
 
 Live callers (a chat UI, an agent, a voice assistant) keep calling llama-swap directly. Background jobs
 (nightly reports, log digests, batch evaluations) go through `cdq` instead, and the worker runs them only
@@ -23,6 +34,16 @@ when they won't get in the way:
 - **Watch a job live**: `cdq tail running` streams the reasoning and answer while it runs.
 
 It is one Python file with no dependencies beyond the standard library (Python 3.11+, Linux).
+
+## Repository structure
+
+```text
+codasaur-queue/
+├── codasaur_queue.py  # Queue CLI and worker
+├── systemd/           # User service
+├── examples/          # Client and monitoring examples
+└── tests/             # Offline unit tests
+```
 
 ## Why
 
