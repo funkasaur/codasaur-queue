@@ -188,6 +188,10 @@ def worker_state(c):
 
 
 # ── client API ──────────────────────────────────────────────────────────────────────────────────────
+TOKEN_LIMIT_ALIASES = ("n_predict", "max_completion_tokens")
+_TOKEN_LIMIT_UNSET = object()
+
+
 def validate_token_cap(max_tokens, body):
     try:
         requested = int(max_tokens)
@@ -197,22 +201,25 @@ def validate_token_cap(max_tokens, body):
         raise ValueError("max_tokens must be a positive integer")
     if requested > MAX_TOKENS_CAP:
         raise ValueError(f"max_tokens {requested} exceeds queue cap {MAX_TOKENS_CAP} (CDQ_MAX_TOKENS_CAP)")
-    for alias in ("n_predict", "max_completion_tokens"):
+    for alias in TOKEN_LIMIT_ALIASES:
         if alias in body and (type(body[alias]) is not int or body[alias] != requested):
             raise ValueError(f"{alias} conflicts with max_tokens")
     return requested
 
 
-def submit(messages, kind="adhoc", priority=5, deadline_s=3600, max_tokens=4096, max_attempts=3,
+def submit(messages, kind="adhoc", priority=5, deadline_s=3600, max_tokens=_TOKEN_LIMIT_UNSET, max_attempts=3,
            dedupe_key=None, *, topic=None, max_run_s=None, **params):
     """Queue a chat request. `params` go into the request body (temperature, chat_template_kwargs, ...).
+    The token limit defaults to 4096 when neither max_tokens nor an alias is supplied.
     With dedupe_key, an existing job with the same key is returned instead of queuing a duplicate.
     Deadline limits pending time. max_run_s limits each started attempt.
     An optional topic is display metadata for live viewers."""
     body = dict(params)
     body["messages"] = messages
+    if max_tokens is _TOKEN_LIMIT_UNSET:
+        max_tokens = next((body[alias] for alias in TOKEN_LIMIT_ALIASES if alias in body), 4096)
     body["max_tokens"] = validate_token_cap(max_tokens, body)
-    for alias in ("n_predict", "max_completion_tokens"):
+    for alias in TOKEN_LIMIT_ALIASES:
         body.pop(alias, None)
     body.setdefault("model", MAIN_MODEL)
     if not body["model"]:
@@ -804,7 +811,7 @@ def work_one(c, log, live=None, limits=None, *, clock=time.time, monotonic=time.
         if state and state["hold_since"] is not None:
             return False
         t0, tick = clock(), monotonic()
-        if "max_tokens" in body or any(alias in body for alias in ("n_predict", "max_completion_tokens")):
+        if "max_tokens" in body or any(alias in body for alias in TOKEN_LIMIT_ALIASES):
             try:
                 validate_token_cap(body.get("max_tokens", 4096), body)
             except ValueError as exc:
@@ -834,7 +841,7 @@ def work_one(c, log, live=None, limits=None, *, clock=time.time, monotonic=time.
         outcome, reason, err = "done", output.finish_reason or "unknown", None
         completion = output.usage.get("completion_tokens")
         max_tokens = body.get("max_tokens")
-        if reason not in ("length", "context-full") and type(completion) is int and type(max_tokens) is int:
+        if output.finish_reason is None and type(completion) is int and type(max_tokens) is int:
             if completion >= max_tokens:
                 reason = "length"
         if reason in ("length", "context-full"):
@@ -1169,7 +1176,10 @@ def main():
             else:
                 extra = json.load(sys.stdin)
             msgs = extra.pop("messages")
-        max_tokens = extra.pop("max_tokens", 4096)
+        if a.max_tokens is not None:
+            extra["max_tokens"] = a.max_tokens
+            for alias in TOKEN_LIMIT_ALIASES:
+                extra.pop(alias, None)
         topic = extra.pop("topic", None)
         max_run_s = extra.pop("max_run_s", None)
         if a.max_run_min is not None:
@@ -1177,7 +1187,6 @@ def main():
         try:
             jid = submit(msgs, kind=a.kind, topic=a.topic if a.topic is not None else topic,
                          priority=a.priority, deadline_s=a.deadline_min * 60,
-                         max_tokens=max_tokens if a.max_tokens is None else a.max_tokens,
                          max_attempts=a.attempts, dedupe_key=a.dedupe, max_run_s=max_run_s, **extra)
         except ValueError as exc:
             s.error(str(exc))

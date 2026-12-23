@@ -122,6 +122,36 @@ class QueueTests(unittest.TestCase):
                 cdq.main()
             self.assertEqual(json.loads(cdq.get(output.getvalue().strip())["request"])["max_tokens"], expected)
 
+    def test_submit_token_aliases_from_file_and_api(self):
+        request = self.root / "request.json"
+        for alias in ("max_completion_tokens", "n_predict"):
+            with self.subTest(alias=alias, source="api"):
+                jid = cdq.submit([], max_run_s=600, **{alias: 512})
+                body = json.loads(cdq.get(jid)["request"])
+                self.assertEqual(body["max_tokens"], 512)
+                self.assertNotIn(alias, body)
+            for extra, expected in (([], 512), (["--max-tokens", "128"], 128)):
+                with self.subTest(alias=alias, flags=extra):
+                    request.write_text(json.dumps({"messages": [], alias: 512}))
+                    with (patch.object(cdq.sys, "argv", ["cdq", "submit", "--file", str(request), *extra]),
+                          redirect_stdout(io.StringIO()) as output):
+                        cdq.main()
+                    body = json.loads(cdq.get(output.getvalue().strip())["request"])
+                    self.assertEqual(body["max_tokens"], expected)
+                    self.assertNotIn(alias, body)
+
+    def test_submit_rejects_conflicting_explicit_token_limits(self):
+        request = self.root / "request.json"
+        for limits in ({"max_tokens": 256, "max_completion_tokens": 512},
+                       {"n_predict": 256, "max_completion_tokens": 512}):
+            with self.subTest(limits=limits):
+                request.write_text(json.dumps({"messages": [], **limits}))
+                with (patch.object(cdq.sys, "argv", ["cdq", "submit", "--file", str(request)]),
+                      redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_code):
+                    cdq.main()
+                self.assertEqual(exit_code.exception.code, 2)
+                self.assertIn("max_completion_tokens conflicts with max_tokens", err.getvalue())
+
     def test_zero_budget_allows_both_priority_classes(self):
         running = {"running": [{"model": cdq.MAIN_MODEL, "state": "ready"}]}
         with (closing(cdq.db()) as c, patch.object(cdq, "BUDGET_S", 0),
@@ -236,8 +266,19 @@ class QueueTests(unittest.TestCase):
                     http.assert_not_called()
             self.assertEqual((cdq.get(jid)["status"], cdq.get(jid)["stop_reason"]), ("failed", "token-cap"))
 
+    def test_complete_answer_at_token_limit_is_done(self):
+        for content, params in (("answer", {}), ('{"value":1}', {"response_format": {"type": "json_object"}})):
+            with self.subTest(params=params):
+                jid = cdq.submit([], max_tokens=20, max_run_s=600, **params)
+                event = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}],
+                         "usage": {"completion_tokens": 20}}
+                with closing(cdq.db()) as c:
+                    self.assertTrue(self.work(c, None, [("data: " + json.dumps(event)).encode()]))
+                job = cdq.get(jid)
+                self.assertEqual((job["status"], job["stop_reason"], job["content"]), ("done", "stop", content))
+
     def test_truncated_json_at_token_limit_is_capped(self):
-        for finish, completion in (("length", 10), ("stop", 20)):
+        for finish, completion in (("length", 10), (None, 20)):
             with self.subTest(finish=finish):
                 jid = cdq.submit([], max_tokens=20, max_run_s=600, response_format={"type": "json_object"})
                 event = {"choices": [{"delta": {"content": '{"value":', "reasoning_content": "thinking"},
@@ -250,9 +291,11 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(cdq.get_failure(jid)["content"], '{"value":')
 
     def test_json_mode_retries_invalid_json_and_accepts_complete_json(self):
-        jid = cdq.submit([], max_run_s=600, response_format={"type": "json_schema"})
+        jid = cdq.submit([], max_tokens=20, max_run_s=600, response_format={"type": "json_schema"})
         with closing(cdq.db()) as c:
-            self.assertTrue(self.work(c, None, [PARTIAL]))
+            event = {"choices": [{"delta": {"content": "partial"}, "finish_reason": "stop"}],
+                     "usage": {"completion_tokens": 20}}
+            self.assertTrue(self.work(c, None, [("data: " + json.dumps(event)).encode()]))
             self.assertEqual(cdq.get(jid)["stop_reason"], "invalid-json")
             self.clock.sleep(60)
             event = {"choices": [{"delta": {"content": '{"value":1}'}, "finish_reason": "stop"}]}

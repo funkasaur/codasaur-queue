@@ -95,12 +95,12 @@ cdq prune --older-than 30 # delete terminal jobs and completed runs older than 3
 `--file` (or stdin) takes an OpenAI-style chat request body: `messages` plus any extra fields
 (`temperature`, `chat_template_kwargs`, `model`, ...), which are passed through. `topic` and `max_run_s`
 in that body are read as job settings, not sent to the server.
-`--max-tokens` overrides a request body's `max_tokens`. If both are omitted, the default is 4096.
-Requests above `CDQ_MAX_TOKENS_CAP` (default 16384) are rejected with a clear error. Set this variable on
-both the client and worker when raising or lowering the ceiling. The aliases `n_predict` and
-`max_completion_tokens` must agree with `max_tokens`. Keep routine requests small and choose a ceiling
-appropriate for your server. Requests in JSON mode (`response_format.type` of `json_object` or `json_schema`)
-must produce valid JSON to succeed.
+`--max-tokens` overrides all token limits in the request body. Without that flag, `max_tokens`,
+`n_predict`, or `max_completion_tokens` sets the limit, and any supplied values must agree. If none
+are supplied, the default is 4096. Requests above `CDQ_MAX_TOKENS_CAP` (default 16384) are rejected.
+Set this variable on both the client and worker when raising or lowering the ceiling. Keep routine
+requests small and choose a ceiling appropriate for your server. Requests in JSON mode
+(`response_format.type` of `json_object` or `json_schema`) must produce valid JSON to succeed.
 
 Pruning uses the completion time and requires a positive whole number of days. For legacy terminal jobs
 without a completion time it uses creation time. Pending and running jobs and unfinished runs are kept.
@@ -132,9 +132,9 @@ job = cdq.wait(jid, timeout=None)     # returns at done / failed / cancelled / e
 print(job["status"], job["content"])
 ```
 
-Job states: `pending`, `running`, `done`, `failed` (retries used up), `cancelled`, `expired` (deadline
-passed before it started), `capped` (hit its run cap or generation limit). With `dedupe_key`, submitting the same key again
-returns the existing job.
+Job states: `pending`, `running`, `done`, `failed` (retries used up or rejected by the worker),
+`cancelled`, `expired` (deadline passed before it started), `capped` (hit its run cap or generation
+limit). With `dedupe_key`, submitting the same key again returns the existing job.
 
 **Deadlines and holds.** The deadline is a waiting allowance: it runs while a job is pending (including retry
 backoff) and pauses while the queue is held or the job is running. `wait(timeout=...)` also excludes hold
