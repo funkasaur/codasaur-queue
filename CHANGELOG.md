@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 - 2026-12-23
 
 - Support HTTPS streaming and optional bearer authentication for llama-swap requests.
 - Preserve JSON request token limits and sample configured sensors before starting the worker loop.
