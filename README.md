@@ -23,13 +23,15 @@ when they won't get in the way:
   job never makes llama-swap load a different model, so it can't evict the main model or its prompt cache.
   (On an empty router, a job for the main model may load it, as a live caller would.)
 - **Hourly budget**: at most `CDQ_BUDGET_S` seconds of generation per rolling hour. Low-priority jobs
-  (priority >= 6) get 75 % of it, so bulk work can't starve a nightly report.
+  (priority >= 6) get 75 % of it, so bulk work can't starve a nightly report. Set it to `0` to disable
+  both hourly budget checks.
 - **Per-job limits**: priority (lower runs first), a deadline for queue wait, an output-token cap,
   bounded retries with exponential backoff, and a per-attempt wall-clock run cap (`capped`, never retried).
 - **Safety holds (optional)**: GPU temperature and UPS state. Hot GPUs or a UPS off mains hold new starts;
   very hot GPUs or a UPS on battery also stop the running job, which goes back to the queue without losing
   a retry. Holds release only after readings stay good for 180 s.
-- **An empty answer is a failure**: a stream that ends with reasoning and no final content is retried.
+- **Incomplete answers fail**: reasoning-only answers and interrupted streams are retried. A generation
+  limit produces a terminal `capped` result, including for truncated JSON.
 - **Everything persists in SQLite**: jobs, every run, timings, token usage, results.
 - **Watch a job live**: `cdq tail running` streams the reasoning and answer while it runs.
 
@@ -81,6 +83,8 @@ cdq submit --kind test --max-run-min 20 --prompt "Say hi" --wait
 cdq submit --kind digest --priority 2 --topic "Nightly log digest" --file request.json
 cdq list                  # newest jobs
 cdq get <id>              # one job as JSON (result in "content")
+cdq failures --since 7d   # retained stopped streams; optional --kind filter
+cdq failure <id>          # partial reasoning and answer (or select --attempt N)
 cdq cancel <id>           # pending: cancelled at once; running: the stream is closed within ~2 s
 cdq tail running          # follow the running job (or `tail <id>`); Ctrl-C detaches
 cdq stats --hours 24      # counts, queue wait and run time percentiles, budget used, current hold
@@ -92,11 +96,30 @@ cdq prune --older-than 30 # delete terminal jobs and completed runs older than 3
 (`temperature`, `chat_template_kwargs`, `model`, ...), which are passed through. `topic` and `max_run_s`
 in that body are read as job settings, not sent to the server.
 `--max-tokens` overrides a request body's `max_tokens`. If both are omitted, the default is 4096.
-All values are subject to `CDQ_MAX_TOKENS_CAP`.
+Requests above `CDQ_MAX_TOKENS_CAP` (default 16384) are rejected with a clear error. Set this variable on
+both the client and worker when raising or lowering the ceiling. The aliases `n_predict` and
+`max_completion_tokens` must agree with `max_tokens`. Keep routine requests small and choose a ceiling
+appropriate for your server. Requests in JSON mode (`response_format.type` of `json_object` or `json_schema`)
+must produce valid JSON to succeed.
 
 Pruning uses the completion time and requires a positive whole number of days. For legacy terminal jobs
 without a completion time it uses creation time. Pending and running jobs and unfinished runs are kept.
 History and metrics reflect the remaining rows, and dedupe keys from deleted jobs can be reused.
+Pruning jobs and completed runs preserves stopped-stream records for their own retention window.
+
+**Stopped attempts.** `cdq get` includes `stop_reason` for each stopped job, including the model's finish
+reason on success when supplied. Pending jobs that have never run have no stop reason. Existing terminal
+jobs without a recorded reason are migrated using their status where possible, or `unknown`. Failed
+attempts, retries, safety holds, cancellations during generation and capped streams keep their available
+content, reasoning and usage in a separate SQLite record. A worker restart saves the latest available
+live snapshot and counts the interrupted attempt toward the retry limit. Pending cancellations and expired
+jobs have a stop reason without a stream record.
+
+By default, retained attempts are kept for 14 days, with cleanup at worker startup and approximately
+hourly thereafter, or when running `cdq prune`. Change the window with `CDQ_FAILURE_KEEP_DAYS` on the worker
+and clients. Each retained content and reasoning field keeps up to 2 MiB of UTF-8 text (the tail for
+larger fields). The `failure` command displays the most recent retained attempt, or the specific stream
+number shown by `failures`. Stream numbers can differ from retry counts after safety holds.
 
 From Python (put the repo on `sys.path`):
 
@@ -110,7 +133,7 @@ print(job["status"], job["content"])
 ```
 
 Job states: `pending`, `running`, `done`, `failed` (retries used up), `cancelled`, `expired` (deadline
-passed before it started), `capped` (hit its run cap). With `dedupe_key`, submitting the same key again
+passed before it started), `capped` (hit its run cap or generation limit). With `dedupe_key`, submitting the same key again
 returns the existing job.
 
 **Deadlines and holds.** The deadline is a waiting allowance: it runs while a job is pending (including retry
@@ -128,10 +151,11 @@ any client the same `CDQ_DB`.
 | `CDQ_SWAP` | `http://127.0.0.1:8080` | llama-swap HTTP or HTTPS base URL |
 | `CDQ_API_KEY` | (off) | bearer token for llama-swap discovery, slot checks, and chat requests |
 | `CDQ_DB` | `~/.local/share/codasaur-queue/queue.db` | SQLite database |
-| `CDQ_BUDGET_S` | `1200` | generation seconds per rolling hour |
+| `CDQ_BUDGET_S` | `1200` | generation seconds per rolling hour (0 disables hourly limits) |
 | `CDQ_LOW_PRIORITY` / `CDQ_LOW_SHARE` | `6` / `0.75` | jobs at or above this priority get this share of the budget |
 | `CDQ_MAX_RUN_S` | `1200` | default per-attempt run cap |
-| `CDQ_MAX_TOKENS_CAP` | `16384` | upper bound on any job's `max_tokens` |
+| `CDQ_MAX_TOKENS_CAP` | `16384` | reject requests above this output-token ceiling |
+| `CDQ_FAILURE_KEEP_DAYS` | `14` | days to retain failed and interrupted streams; positive whole number |
 | `CDQ_IDLE_CHECKS` / `CDQ_IDLE_GAP_S` | `2` / `3` | consecutive idle slot samples (and gap) before a start |
 | `CDQ_POLL_S` | `10` | worker poll interval when nothing can start |
 | `CDQ_READ_TIMEOUT_S` | `300` | max silence between stream chunks |

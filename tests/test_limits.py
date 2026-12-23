@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -91,6 +91,7 @@ class QueueTests(unittest.TestCase):
                                          time=self.clock, RESUME_AFTER_S=180, MAIN_MODEL="test-model",
                                          HEAT_SOURCE="textfile", GPU_COUNT=2,
                                          UPS_SELECTOR='ups_status{instance="ups1"}'))
+        self.real_gate = cdq.gate
         self.enterContext(patch.object(cdq, "gate", return_value=None))
 
     def test_https_chat_and_discovery_send_bearer_auth(self):
@@ -120,6 +121,144 @@ class QueueTests(unittest.TestCase):
                   redirect_stdout(io.StringIO()) as output):
                 cdq.main()
             self.assertEqual(json.loads(cdq.get(output.getvalue().strip())["request"])["max_tokens"], expected)
+
+    def test_zero_budget_allows_both_priority_classes(self):
+        running = {"running": [{"model": cdq.MAIN_MODEL, "state": "ready"}]}
+        with (closing(cdq.db()) as c, patch.object(cdq, "BUDGET_S", 0),
+              patch.object(cdq, "gate", self.real_gate), patch.object(cdq, "IDLE_CHECKS", 1),
+              patch.object(cdq, "_http_json", side_effect=[running, [{"is_processing": True}],
+                                                         running, [{"is_processing": False}],
+                                                         running, [{"is_processing": False}]])):
+            c.execute("INSERT INTO runs VALUES('past',1,9000,9999,'done')")
+            low = cdq.submit([], priority=6, max_run_s=600)
+            high = cdq.submit([], priority=1, max_run_s=600)
+            self.assertFalse(self.work(c, None))
+            self.assertEqual(cdq.get(high)["status"], "pending")
+            self.assertTrue(self.work(c, None))
+            self.assertEqual(cdq.get(high)["status"], "done")
+            self.assertTrue(self.work(c, None))
+            self.assertEqual(cdq.get(low)["status"], "done")
+
+    def test_failure_retains_retry_and_final_output(self):
+        jid = cdq.submit([], kind="review", topic="Test", max_attempts=2, max_run_s=600)
+        reason = b'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}],"usage":{"completion_tokens":3}}\n'
+        error = b'data: {"error":"test failure"}\n'
+        with closing(cdq.db()) as c:
+            self.assertTrue(self.work(c, None, [PARTIAL, reason, error]))
+            self.assertEqual(cdq.get(jid)["status"], "pending")
+            self.assertEqual(cdq.get(jid)["stop_reason"], "stream-error")
+            self.clock.sleep(60)
+            self.assertTrue(self.work(c, None, [reason, error]))
+            self.assertEqual(cdq.get(jid)["status"], "failed")
+            first = cdq.get_failure(jid, 1)
+            latest = cdq.get_failure(jid)
+            self.assertEqual((first["outcome"], first["content"], first["reasoning"], first["topic"]),
+                             ("retry", "partial", "thinking", "Test"))
+            self.assertEqual(json.loads(first["usage"]), {"completion_tokens": 3})
+            self.assertEqual((latest["attempt"], latest["outcome"], latest["stop_reason"]),
+                             (2, "failed", "stream-error"))
+            for args, expected in ((["failures", "--since", "7d", "--kind", "review"], "stream-error"),
+                                   (["failure", jid, "--attempt", "1"], "partial")):
+                with (patch.object(cdq.sys, "argv", ["cdq", *args]), redirect_stdout(io.StringIO()) as output):
+                    cdq.main()
+                self.assertIn(expected, output.getvalue())
+            # Explicit job pruning does not shorten the failure archive's retention.
+            with patch.object(cdq, "FAILURE_KEEP_DAYS", 2):
+                self.clock.sleep(86401)
+                cdq.prune(1)
+                self.assertIsNone(cdq.get(jid))
+                self.assertIsNotNone(cdq.get_failure(jid))
+                self.clock.sleep(86400)
+                cdq.prune_failures(c, self.clock.time())
+                self.assertIsNone(cdq.get_failure(jid))
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM failures").fetchone()[0], 0)
+
+    def test_cancelled_stream_retains_partial_output(self):
+        jid = cdq.submit([], max_run_s=600)
+
+        def chunks():
+            yield PARTIAL
+            cdq.cancel(jid)
+
+        with closing(cdq.db()) as c:
+            self.assertTrue(self.work(c, None, chunks()))
+        self.assertEqual(cdq.get(jid)["stop_reason"], "cancelled")
+        self.assertEqual(cdq.get_failure(jid)["content"], "partial")
+        self.assertIsNone(cdq.get(jid)["content"])
+
+    def test_pending_cancel_and_expiry_have_stop_reasons(self):
+        cancelled = cdq.submit([], max_run_s=600)
+        expired = cdq.submit([], deadline_s=1, max_run_s=600)
+        cdq.cancel(cancelled)
+        self.clock.sleep(2)
+        with closing(cdq.db()) as c:
+            self.assertFalse(self.work(c, None))
+        self.assertEqual(cdq.get(cancelled)["stop_reason"], "cancelled")
+        self.assertEqual(cdq.get(expired)["stop_reason"], "expired")
+
+    def test_restart_archives_live_snapshot_and_respects_retry_limit(self):
+        jid = cdq.submit([], max_attempts=1, max_run_s=600)
+        with closing(cdq.db()) as c:
+            c.execute("UPDATE jobs SET status='running', attempts=1, started=? WHERE id=?", (self.clock.now, jid))
+            c.execute("INSERT INTO runs(job_id, attempt, started) VALUES(?, 1, ?)", (jid, self.clock.now))
+            c.execute("INSERT INTO live VALUES(?,1,'partial','thinking')", (jid,))
+            self.clock.sleep(1)
+            self.assertEqual(cdq.recover_running(c, self.clock.time()), 0)
+            self.assertEqual(cdq.recover_running(c, self.clock.time()), 0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM live").fetchone()[0], 0)
+            self.assertFalse(self.work(c, None))
+        self.assertEqual((cdq.get(jid)["status"], cdq.get(jid)["stop_reason"]), ("failed", "worker-restart"))
+        self.assertEqual((cdq.get_failure(jid)["content"], cdq.get_failure(jid)["reasoning"]),
+                         ("partial", "thinking"))
+
+    def test_token_cap_rejects_oversized_requests_from_cli_and_api(self):
+        with patch.object(cdq, "MAX_TOKENS_CAP", 512):
+            with self.assertRaisesRegex(ValueError, "513 exceeds queue cap 512"):
+                cdq.submit([], max_tokens=513)
+            with self.assertRaisesRegex(ValueError, "n_predict conflicts"):
+                cdq.submit([], max_tokens=512, n_predict=513)
+            jid = cdq.submit([], max_tokens=512, max_completion_tokens=512, max_run_s=600)
+            body = json.loads(cdq.get(jid)["request"])
+            self.assertEqual(body["max_tokens"], 512)
+            self.assertNotIn("max_completion_tokens", body)
+            request = self.root / "request.json"
+            request.write_text(json.dumps({"messages": [], "max_tokens": 513}))
+            with (patch.object(cdq.sys, "argv", ["cdq", "submit", "--file", str(request)]),
+                  redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_code):
+                cdq.main()
+            self.assertEqual(exit_code.exception.code, 2)
+            self.assertIn("513 exceeds queue cap 512", err.getvalue())
+            with closing(cdq.db()) as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 1)
+                with patch.object(cdq, "MAX_TOKENS_CAP", 511), patch.object(cdq.http.client, "HTTPConnection") as http:
+                    self.assertTrue(cdq.work_one(c, self.logs.append, clock=self.clock.time,
+                                                 monotonic=self.clock.monotonic))
+                    http.assert_not_called()
+            self.assertEqual((cdq.get(jid)["status"], cdq.get(jid)["stop_reason"]), ("failed", "token-cap"))
+
+    def test_truncated_json_at_token_limit_is_capped(self):
+        for finish, completion in (("length", 10), ("stop", 20)):
+            with self.subTest(finish=finish):
+                jid = cdq.submit([], max_tokens=20, max_run_s=600, response_format={"type": "json_object"})
+                event = {"choices": [{"delta": {"content": '{"value":', "reasoning_content": "thinking"},
+                                      "finish_reason": finish}], "usage": {"completion_tokens": completion}}
+                with closing(cdq.db()) as c:
+                    self.assertTrue(self.work(c, None, [("data: " + json.dumps(event)).encode()]))
+                    self.assertFalse(self.work(c, None))
+                self.assertEqual(cdq.get(jid)["status"], "capped")
+                self.assertEqual(cdq.get(jid)["stop_reason"], "length")
+                self.assertEqual(cdq.get_failure(jid)["content"], '{"value":')
+
+    def test_json_mode_retries_invalid_json_and_accepts_complete_json(self):
+        jid = cdq.submit([], max_run_s=600, response_format={"type": "json_schema"})
+        with closing(cdq.db()) as c:
+            self.assertTrue(self.work(c, None, [PARTIAL]))
+            self.assertEqual(cdq.get(jid)["stop_reason"], "invalid-json")
+            self.clock.sleep(60)
+            event = {"choices": [{"delta": {"content": '{"value":1}'}, "finish_reason": "stop"}]}
+            self.assertTrue(self.work(c, None, [("data: " + json.dumps(event)).encode()]))
+        self.assertEqual((cdq.get(jid)["status"], cdq.get(jid)["stop_reason"]), ("done", "stop"))
+        self.assertEqual(cdq.get_failure(jid)["content"], "partial")
 
     def test_disabled_sensors_clear_stale_hold_at_startup(self):
         with closing(cdq.db()) as c:
@@ -197,6 +336,8 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((job["status"], job["attempts"], job["content"]), ("pending", 0, None))
         self.assertEqual(job["error"], expected)
         self.assertEqual(job["held_s"], 10)
+        self.assertEqual(cdq.get_failure(jid)["content"], "partial")
+        self.assertEqual(job["stop_reason"], expected)
         self.assertEqual(cdq.budget_used(c, self.clock.time()), 10)
         self.assertFalse(self.work(c, limits))
         return jid
@@ -293,6 +434,8 @@ class QueueTests(unittest.TestCase):
             job = cdq.wait(jid, timeout=0)
             self.assertEqual((job["status"], job["attempts"], job["content"]), ("capped", 1, None))
             self.assertEqual(job["error"], "run cap 0.1s reached after 1.0s")
+            self.assertEqual(job["stop_reason"], "capped")
+            self.assertEqual(cdq.get_failure(jid)["content"], "partial")
             self.assertFalse(self.work(c, limits))
             self.assertEqual(cdq.stats()["run_outcomes"], {"capped": 1})
 
@@ -419,11 +562,17 @@ class QueueTests(unittest.TestCase):
     def test_migrate_old_database_and_run_legacy_job(self):
         with closing(sqlite3.connect(cdq.DB_PATH)) as c:
             c.executescript(OLD_SCHEMA)
+            c.execute("INSERT INTO jobs(id, kind, request, created, deadline, status, content) "
+                      "VALUES('finished', 'legacy', '{}', 0, 1, 'done', 'old answer')")
+            c.commit()
         with closing(cdq.db()) as c, patch.object(cdq, "MAX_RUN_S", 123):
             job = cdq.get("old")
             self.assertIsNone(job["topic"])
             self.assertIsNone(job["max_run_s"])
             self.assertEqual(job["held_s"], 0)
+            self.assertIsNone(job["stop_reason"])
+            self.assertEqual(cdq.get("finished")["stop_reason"], "unknown")
+            self.assertEqual(cdq.get("finished")["content"], "old answer")
             limits = self.setup_limits(c)
             self.assertTrue(self.work(c, limits))
             job = cdq.get("old")

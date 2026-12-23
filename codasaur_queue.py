@@ -25,6 +25,7 @@ queued; the idle gate is what keeps background work out of their way. Limits of 
 Library:  import cdq; jid = cdq.submit(messages, kind="digest", max_run_s=1200); job = cdq.wait(jid, timeout=None)
 CLI:      cdq submit --kind test --max-run-min 20 --prompt "Say hi" --wait
           cdq list | get <id> | cancel <id> | tail <id|running> | stats | metrics | prune | worker
+          cdq failures [--since 7d] [--kind K] | failure <id> [--attempt N]
 Config:   environment variables, see README.md (CDQ_MODEL is required).
 """
 import argparse
@@ -46,6 +47,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 def _values(name, default):
@@ -57,7 +59,7 @@ SWAP = os.environ.get("CDQ_SWAP", "http://127.0.0.1:8080")            # llama-sw
 SWAP_API_KEY = os.environ.get("CDQ_API_KEY", "")
 MAIN_MODEL = os.environ.get("CDQ_MODEL", "")                          # llama-swap model name; required
 DB_PATH = os.path.expanduser(os.environ.get("CDQ_DB", "~/.local/share/codasaur-queue/queue.db"))
-BUDGET_S = int(os.environ.get("CDQ_BUDGET_S", "1200"))      # generation seconds per rolling hour
+BUDGET_S = int(os.environ.get("CDQ_BUDGET_S", "1200"))      # generation seconds per rolling hour; 0 = unlimited
 MAX_RUN_S = int(os.environ.get("CDQ_MAX_RUN_S", "1200"))
 RESUME_AFTER_S = float(os.environ.get("CDQ_RESUME_AFTER_S", "180"))
 # GPU heat hold. Source: "textfile" (node-exporter textfile metric), "nvidia-smi" (core temperature), or "off".
@@ -90,6 +92,11 @@ READ_TIMEOUT_S = int(os.environ.get("CDQ_READ_TIMEOUT_S", "300"))  # max silence
 TERMINAL = ("done", "failed", "cancelled", "expired", "capped")
 LIVE_INTERVAL = 5
 TAIL_INTERVAL = 3
+DAY_S = 86400
+FAILURE_KEEP_DAYS = int(os.environ.get("CDQ_FAILURE_KEEP_DAYS", "14"))
+FAILURE_TEXT_BYTES = 2 * 1024 * 1024
+if FAILURE_KEEP_DAYS < 1:
+    raise ValueError("CDQ_FAILURE_KEEP_DAYS must be a positive whole number")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -114,7 +121,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   cancel INTEGER NOT NULL DEFAULT 0,
   topic TEXT,
   max_run_s REAL,
-  held_s REAL NOT NULL DEFAULT 0
+  held_s REAL NOT NULL DEFAULT 0,
+  stop_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_pick ON jobs(status, priority, created);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_dedupe ON jobs(dedupe_key) WHERE dedupe_key IS NOT NULL;
@@ -131,6 +139,13 @@ CREATE TABLE IF NOT EXISTS worker_state (
 CREATE TABLE IF NOT EXISTS live (
   job_id TEXT PRIMARY KEY, attempt INTEGER NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS failures (
+  job_id TEXT NOT NULL, attempt INTEGER NOT NULL, kind TEXT NOT NULL, topic TEXT,
+  outcome TEXT NOT NULL, stop_reason TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL,
+  usage TEXT NOT NULL, started REAL NOT NULL, finished REAL NOT NULL,
+  PRIMARY KEY (job_id, attempt)
+);
+CREATE INDEX IF NOT EXISTS failures_time ON failures(finished);
 CREATE TRIGGER IF NOT EXISTS live_clear AFTER UPDATE OF status ON jobs
 WHEN OLD.status = 'running' AND NEW.status != 'running'
 BEGIN
@@ -145,16 +160,19 @@ def db():
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
+    migrations = {"topic": "TEXT", "max_run_s": "REAL", "held_s": "REAL NOT NULL DEFAULT 0", "stop_reason": "TEXT"}
     columns = {col["name"] for col in c.execute("PRAGMA table_info(jobs)")}
-    for name, definition in (("topic", "TEXT"), ("max_run_s", "REAL"), ("held_s", "REAL NOT NULL DEFAULT 0")):
-        if name in columns:
-            continue
-        try:
-            c.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
-        except sqlite3.OperationalError:
-            # Another client may have migrated the table between the schema check and ALTER.
-            if not any(col["name"] == name for col in c.execute("PRAGMA table_info(jobs)")):
-                raise
+    if migrations.keys() - columns:
+        with write_transaction(c):
+            # Recheck after taking the write lock in case another client has migrated the database.
+            columns = {col["name"] for col in c.execute("PRAGMA table_info(jobs)")}
+            for name, definition in migrations.items():
+                if name not in columns:
+                    c.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+            if "stop_reason" not in columns:
+                c.execute("UPDATE jobs SET stop_reason=CASE WHEN status IN ('cancelled','expired','capped') "
+                          "THEN status ELSE 'unknown' END "
+                          "WHERE status IN ('done','failed','cancelled','expired','capped')")
     return c
 
 
@@ -170,6 +188,21 @@ def worker_state(c):
 
 
 # ── client API ──────────────────────────────────────────────────────────────────────────────────────
+def validate_token_cap(max_tokens, body):
+    try:
+        requested = int(max_tokens)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("max_tokens must be a positive integer") from exc
+    if isinstance(max_tokens, bool) or (not isinstance(max_tokens, str) and max_tokens != requested) or requested <= 0:
+        raise ValueError("max_tokens must be a positive integer")
+    if requested > MAX_TOKENS_CAP:
+        raise ValueError(f"max_tokens {requested} exceeds queue cap {MAX_TOKENS_CAP} (CDQ_MAX_TOKENS_CAP)")
+    for alias in ("n_predict", "max_completion_tokens"):
+        if alias in body and (type(body[alias]) is not int or body[alias] != requested):
+            raise ValueError(f"{alias} conflicts with max_tokens")
+    return requested
+
+
 def submit(messages, kind="adhoc", priority=5, deadline_s=3600, max_tokens=4096, max_attempts=3,
            dedupe_key=None, *, topic=None, max_run_s=None, **params):
     """Queue a chat request. `params` go into the request body (temperature, chat_template_kwargs, ...).
@@ -178,7 +211,9 @@ def submit(messages, kind="adhoc", priority=5, deadline_s=3600, max_tokens=4096,
     An optional topic is display metadata for live viewers."""
     body = dict(params)
     body["messages"] = messages
-    body["max_tokens"] = min(int(max_tokens), MAX_TOKENS_CAP)
+    body["max_tokens"] = validate_token_cap(max_tokens, body)
+    for alias in ("n_predict", "max_completion_tokens"):
+        body.pop(alias, None)
     body.setdefault("model", MAIN_MODEL)
     if not body["model"]:
         raise ValueError("no model: set CDQ_MODEL or pass model=")
@@ -209,6 +244,15 @@ def get(jid):
     return dict(row) if row else None
 
 
+def get_failure(jid, attempt=None):
+    """Return the latest retained failed stream, or a specific stream number."""
+    with closing(db()) as c:
+        row = c.execute("SELECT * FROM failures WHERE job_id=? AND (? IS NULL OR attempt=?) "
+                        "AND finished >= ? ORDER BY attempt DESC LIMIT 1",
+                        (jid, attempt, attempt, time.time() - FAILURE_KEEP_DAYS * DAY_S)).fetchone()
+    return dict(row) if row else None
+
+
 def wait(jid, timeout=3600, poll=5):
     """Return at terminal status or after a timeout, crediting holds and interrupted runs."""
     started = time.monotonic()
@@ -236,7 +280,7 @@ def wait(jid, timeout=3600, poll=5):
 
 def cancel(jid):
     with closing(db()) as c, write_transaction(c):
-        c.execute("UPDATE jobs SET status='cancelled', finished=?, error='cancelled before start' "
+        c.execute("UPDATE jobs SET status='cancelled', finished=?, error='cancelled before start', stop_reason='cancelled' "
                   "WHERE id=? AND status='pending'", (time.time(), jid))
         c.execute("UPDATE jobs SET cancel=1 WHERE id=? AND status='running'", (jid,))
 
@@ -302,8 +346,32 @@ def read_ups():
 
 
 def expire_pending(c, now):
-    c.execute("UPDATE jobs SET status='expired', finished=?, error=COALESCE(error,'deadline passed before start') "
+    c.execute("UPDATE jobs SET status='expired', finished=?, stop_reason='expired', "
+              "error=COALESCE(error,'deadline passed before start') "
               "WHERE status='pending' AND deadline < ?", (now, now))
+
+
+def prune_failures(c, now):
+    c.execute("DELETE FROM failures WHERE finished < ?", (now - FAILURE_KEEP_DAYS * DAY_S,))
+
+
+def failure_tail(value):
+    encoded = value.encode("utf-8", "replace")
+    if len(encoded) <= FAILURE_TEXT_BYTES:
+        return encoded.decode("utf-8")
+    marker = "[truncated, showing the tail]\n"
+    return marker + encoded[-(FAILURE_TEXT_BYTES - len(marker)):].decode("utf-8", "ignore")
+
+
+def save_failure(c, job, outcome, reason, content, reasoning, usage, started, finished):
+    # A safety hold refunds a retry, but each stopped stream needs a distinct number.
+    # Explicit history pruning can remove earlier runs while a job is still pending.
+    attempt = c.execute("SELECT MAX((SELECT COUNT(*) FROM runs WHERE job_id=?), "
+                        "COALESCE((SELECT MAX(attempt) FROM failures WHERE job_id=?), 0) + 1)",
+                        (job["id"], job["id"])).fetchone()[0]
+    c.execute("INSERT INTO failures VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (job["id"], attempt, job["kind"], job["topic"], outcome, reason, failure_tail(content),
+               failure_tail(reasoning), usage, started, finished))
 
 
 class QueueLimits:
@@ -586,13 +654,20 @@ class StreamStopped(Exception):
         self.outcome = outcome
 
 
-def run_request(job, body, live, started, run_id, limits, clock, tick):
+@dataclass
+class StreamOutput:
+    content: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    finish_reason: str | None = None
+
+
+def run_request(job, body, live, started, run_id, limits, clock, tick, output):
     """Stream one chat completion, interrupting even a silent stream when the watcher stops it."""
     body = dict(body, stream=True, stream_options={"include_usage": True})
     url = urllib.parse.urlsplit(SWAP)
     connection, port = (http.client.HTTPSConnection, 443) if url.scheme == "https" else (http.client.HTTPConnection, 80)
     conn = connection(url.hostname, url.port or port, timeout=min(2, job["max_run_s"]))
-    content, reasoning, usage, timings = [], [], None, None
     stopped = {}
     done = threading.Event()
 
@@ -630,7 +705,7 @@ def run_request(job, body, live, started, run_id, limits, clock, tick):
             live.follow(dict(id=job["id"], kind=job["kind"], topic=display_topic(job, body),
                              attempt=job["attempts"] + 1, started=started, run_id=run_id,
                              max_run_s=job["max_run_s"], model=body.get("model", MAIN_MODEL)),
-                        content, reasoning)
+                        output.content, output.reasoning)
         conn.connect()
         stream_socket = getattr(conn, "sock", None)
         if stream_socket:
@@ -649,27 +724,35 @@ def run_request(job, body, live, started, run_id, limits, clock, tick):
             if data == "[DONE]":
                 break
             ev = json.loads(data)
+            if ev.get("usage"):
+                output.usage.update(ev["usage"])
+            if ev.get("timings"):
+                output.usage["timings"] = ev["timings"]
             if ev.get("error"):
                 raise RuntimeError(f"server error: {ev['error']}")
-            usage = ev.get("usage") or usage
-            timings = ev.get("timings") or timings
             for ch in ev.get("choices") or []:
                 d = ch.get("delta") or {}
-                if d.get("content"):
-                    content.append(d["content"])
-                if d.get("reasoning_content"):
-                    reasoning.append(d["reasoning_content"])
+                for key, chunks in (("content", output.content), ("reasoning_content", output.reasoning)):
+                    value = d.get(key)
+                    if value:
+                        if not isinstance(value, str):
+                            raise ValueError(f"invalid stream delta for {key}")
+                        chunks.append(value)
+                if ch.get("finish_reason"):
+                    output.finish_reason = str(ch["finish_reason"])
+        else:
+            if output.finish_reason is None:
+                raise RuntimeError("stream ended before a finish reason or [DONE]")
         with closing(read_db()) as wc:
             reason = check_stop(wc)
             if reason:
                 raise reason
-    except (OSError, http.client.HTTPException, ValueError, RuntimeError):
-        if not stopped:
-            with closing(read_db()) as wc:
-                reason = check_stop(wc)
-            if reason:
-                raise reason
-            raise
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError, TypeError, AttributeError) as exc:
+        with closing(read_db()) as wc:
+            reason = stopped.get("why") or check_stop(wc)
+        if reason:
+            raise reason from exc
+        raise
     finally:
         done.set()
         if watcher.ident is not None:
@@ -679,10 +762,6 @@ def run_request(job, body, live, started, run_id, limits, clock, tick):
             live.clear()
     if stopped:
         raise stopped["why"]
-    u = dict(usage or {})
-    if timings:
-        u["timings"] = timings
-    return "".join(content), "".join(reasoning), u
 
 
 def work_one(c, log, live=None, limits=None, *, clock=time.time, monotonic=time.monotonic):
@@ -699,13 +778,13 @@ def work_one(c, log, live=None, limits=None, *, clock=time.time, monotonic=time.
         return False
     used = budget_used(c, now)
     low_cap = BUDGET_S * LOW_SHARE
-    if used >= BUDGET_S or all(j["priority"] >= LOW_PRIORITY for j in jobs) and used >= low_cap:
+    if BUDGET_S > 0 and (used >= BUDGET_S or all(j["priority"] >= LOW_PRIORITY for j in jobs) and used >= low_cap):
         log(f"budget: {used:.0f}/{BUDGET_S}s used this hour (background share {low_cap:.0f}s); waiting")
         return False
     # Gate once per model, in queue order, so a job waiting for an unloaded model doesn't block the rest.
     job, verdicts = None, {}
     for cand in jobs:
-        if cand["priority"] >= LOW_PRIORITY and used >= low_cap:
+        if BUDGET_S > 0 and cand["priority"] >= LOW_PRIORITY and used >= low_cap:
             continue
         model = json.loads(cand["request"]).get("model", MAIN_MODEL)
         if model not in verdicts:
@@ -725,6 +804,16 @@ def work_one(c, log, live=None, limits=None, *, clock=time.time, monotonic=time.
         if state and state["hold_since"] is not None:
             return False
         t0, tick = clock(), monotonic()
+        if "max_tokens" in body or any(alias in body for alias in ("n_predict", "max_completion_tokens")):
+            try:
+                validate_token_cap(body.get("max_tokens", 4096), body)
+            except ValueError as exc:
+                rejected = c.execute("UPDATE jobs SET status='failed', finished=?, error=?, stop_reason='token-cap' "
+                                     "WHERE id=? AND status='pending' AND deadline >= ?",
+                                     (t0, str(exc), job["id"], t0))
+                if rejected.rowcount:
+                    log(f"reject {job['id']}: {exc}")
+                return bool(rejected.rowcount)
         claimed = c.execute("UPDATE jobs SET status='running', attempts=?, started=COALESCE(started, ?), max_run_s=? "
                             "WHERE id=? AND status='pending' AND deadline >= ?",
                             (attempt, t0, job["max_run_s"], job["id"], t0))
@@ -734,43 +823,88 @@ def work_one(c, log, live=None, limits=None, *, clock=time.time, monotonic=time.
                            (job["id"], attempt, t0)).lastrowid
     log(f"start {job['id']} ({job['kind']}, p{job['priority']}, attempt {attempt}/{job['max_attempts']}, "
         f"waited {t0 - job['created']:.0f}s)")
-    outcome, err = "done", None
+    output = StreamOutput()
     try:
-        content, reasoning, usage = run_request(job, body, live, t0, run_id, limits, monotonic, tick)
-        if not content.strip():
-            raise ValueError(f"reasoning-only stop: no final content ({len(reasoning)} reasoning chars)")
+        run_request(job, body, live, t0, run_id, limits, monotonic, tick, output)
     except StreamStopped as e:
-        outcome, err = e.outcome, str(e)
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, RuntimeError) as e:
-        outcome, err = "retry", f"{type(e).__name__}: {e}"
+        outcome, reason, err = e.outcome, e.outcome, str(e)
+    except (http.client.HTTPException, OSError, ValueError, RuntimeError, TypeError, AttributeError) as e:
+        outcome, reason, err = "retry", "stream-error", f"{type(e).__name__}: {e}"
+    else:
+        outcome, reason, err = "done", output.finish_reason or "unknown", None
+        completion = output.usage.get("completion_tokens")
+        max_tokens = body.get("max_tokens")
+        if reason not in ("length", "context-full") and type(completion) is int and type(max_tokens) is int:
+            if completion >= max_tokens:
+                reason = "length"
+        if reason in ("length", "context-full"):
+            outcome, err = "capped", f"incomplete: generation reached {reason}"
+    content, reasoning = "".join(output.content), "".join(output.reasoning)
+    usage = json.dumps(output.usage)
+    if outcome == "done" and not content.strip():
+        outcome, reason = "retry", "reasoning-only"
+        err = f"ValueError: reasoning-only stop: no final content ({len(reasoning)} reasoning chars)"
+    elif outcome == "capped" and reason in ("length", "context-full") and not content.strip() and reasoning.strip():
+        err += f"; reasoning-only stop: no final content ({len(reasoning)} reasoning chars)"
+    response_format = body.get("response_format")
+    if outcome == "done" and isinstance(response_format, dict) and response_format.get("type") in ("json_object", "json_schema"):
+        try:
+            json.loads(content)
+        except ValueError as exc:
+            outcome, reason, err = "retry", "invalid-json", f"incomplete or invalid JSON: {exc}"
     t1, duration = clock(), monotonic() - tick
     run_s = job["run_s"] + duration
     with write_transaction(c):
         if c.execute("SELECT cancel FROM jobs WHERE id=?", (job["id"],)).fetchone()["cancel"]:
-            outcome, err = "cancelled", "cancelled while running"
+            outcome, reason, err = "cancelled", "cancelled", "cancelled while running"
         c.execute("UPDATE runs SET finished=?, outcome=? WHERE rowid=?", (t1, outcome, run_id))
         held = outcome in ("held-heat", "held-ups")
+        requeue = held or (outcome == "retry" and attempt < job["max_attempts"])
+        final = "failed" if outcome == "retry" and not requeue else outcome
+        if outcome != "done":
+            save_failure(c, job, final, reason, content, reasoning, usage, t0, t1)
         if outcome == "done":
-            c.execute("UPDATE jobs SET status='done', finished=?, run_s=?, content=?, reasoning=?, usage=?, error=NULL "
-                      "WHERE id=?", (t1, run_s, content, reasoning, json.dumps(usage), job["id"]))
-        elif held or (outcome == "retry" and attempt < job["max_attempts"]):
+            c.execute("UPDATE jobs SET status='done', finished=?, run_s=?, content=?, reasoning=?, usage=?, "
+                      "error=NULL, stop_reason=? WHERE id=?", (t1, run_s, content, reasoning, usage, reason, job["id"]))
+        elif requeue:
             state = worker_state(c)
             since = state["hold_since"] if state else None
             # Active time does not use up the pending deadline. The current hold will credit its own time.
             deadline_credit = max(0, (t1 if since is None else min(t1, since)) - t0)
             backoff = 0 if held else 60 * 2 ** (attempt - 1)
             c.execute("UPDATE jobs SET status='pending', attempts=?, next_try=?, run_s=?, error=?, "
-                      "deadline=deadline + ?, held_s=held_s + ? WHERE id=?",
+                      "deadline=deadline + ?, held_s=held_s + ?, stop_reason=? WHERE id=?",
                       (attempt - int(held), t1 + backoff, run_s, outcome if held else err,
-                       deadline_credit, deadline_credit if held else 0, job["id"]))
+                       deadline_credit, deadline_credit if held else 0, reason, job["id"]))
             if not held:
                 outcome = f"retry in {backoff}s"
         else:
-            final = "failed" if outcome == "retry" else outcome
-            c.execute("UPDATE jobs SET status=?, finished=?, run_s=?, error=? WHERE id=?",
-                      (final, t1, run_s, err, job["id"]))
+            c.execute("UPDATE jobs SET status=?, finished=?, run_s=?, error=?, stop_reason=? WHERE id=?",
+                      (final, t1, run_s, err, reason, job["id"]))
     log(f"end {job['id']}: {outcome} in {duration:.0f}s" + (f" — {err}" if err else ""))
     return True
+
+
+def recover_running(c, now):
+    with write_transaction(c):
+        jobs = c.execute(
+            "SELECT jobs.*, runs.started AS run_started, live.content AS live_content, "
+            "live.reasoning AS live_reasoning FROM jobs "
+            "LEFT JOIN runs ON runs.job_id=jobs.id AND runs.finished IS NULL "
+            "LEFT JOIN live ON live.job_id=jobs.id AND live.attempt=jobs.attempts "
+            "WHERE jobs.status='running'"
+        ).fetchall()
+        for job in jobs:
+            status = ("cancelled" if job["cancel"] else
+                      "failed" if job["attempts"] >= job["max_attempts"] else "pending")
+            reason = "cancelled" if job["cancel"] else "worker-restart"
+            outcome = "retry" if status == "pending" else status
+            save_failure(c, job, outcome, reason, job["live_content"] or "", job["live_reasoning"] or "",
+                         "{}", job["run_started"] or job["started"] or now, now)
+            c.execute("UPDATE jobs SET status=?, finished=?, error='worker restarted mid-run', stop_reason=? "
+                      "WHERE id=?", (status, None if status == "pending" else now, reason, job["id"]))
+        c.execute("UPDATE runs SET finished=started, outcome='worker restart' WHERE finished IS NULL")
+        return sum(job["attempts"] < job["max_attempts"] and not job["cancel"] for job in jobs)
 
 
 def worker():
@@ -784,9 +918,7 @@ def worker():
         sys.exit(f"cdq worker: CDQ_HEAT_SOURCE must be off, textfile or nvidia-smi, not {HEAT_SOURCE!r}")
     c = db()
     # A job left 'running' by a crash or restart goes back to the queue (counts as a used attempt).
-    with write_transaction(c):
-        n = c.execute("UPDATE jobs SET status='pending', error='worker restarted mid-run' WHERE status='running'").rowcount
-        c.execute("UPDATE runs SET finished=started, outcome='worker restart' WHERE finished IS NULL")
+    n = recover_running(c, time.time())
     limits = QueueLimits(c, log)
     limits.sample(c)
     done = threading.Event()
@@ -797,9 +929,13 @@ def worker():
     threading.Thread(target=live.run, daemon=True, name="cdq-live").start()
     log(f"worker up: db={DB_PATH} model={MAIN_MODEL} budget={BUDGET_S}s/h heat={HEAT_SOURCE} "
         f"ups={'on' if UPS_SELECTOR else 'off'} requeued={n}")
+    next_prune = 0
     try:
         while True:
             try:
+                if time.monotonic() >= next_prune:
+                    prune_failures(c, time.time())
+                    next_prune = time.monotonic() + 3600
                 if not work_one(c, log, live, limits):
                     time.sleep(POLL_S)
             except Exception as e:            # keep the worker alive; the job row keeps its state
@@ -931,7 +1067,29 @@ def prune(older_than):
         c.execute(f"DELETE FROM live WHERE job_id IN (SELECT id FROM jobs WHERE {conditions})", params)
         jobs = c.execute(f"DELETE FROM jobs WHERE {conditions}", params).rowcount
         runs = c.execute("DELETE FROM runs WHERE finished < ?", (cutoff,)).rowcount
+        prune_failures(c, time.time())
     return {"jobs": jobs, "runs": runs}
+
+
+def since_days(value):
+    match = re.fullmatch(r"([0-9]+)d", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected a duration in days, for example 7d")
+    return int(match[1])
+
+
+def list_failures(since=None, kind=None):
+    days = FAILURE_KEEP_DAYS if since is None else min(since, FAILURE_KEEP_DAYS)
+    with closing(db()) as c:
+        rows = c.execute(
+            "SELECT job_id, attempt, kind, topic, outcome, stop_reason, "
+            "length(content) + length(reasoning) AS chars FROM failures "
+            "WHERE finished >= ? AND (? IS NULL OR kind=?) ORDER BY finished DESC, attempt DESC",
+            (time.time() - days * DAY_S, kind, kind))
+        print("id\tattempt\tkind\ttopic\toutcome\tstop reason\tchars")
+        for row in rows:
+            print("\t".join(terminal_text(str(value)).replace("\t", " ").replace("\n", " ")
+                            if value is not None else "" for value in row))
 
 
 def _label(value):
@@ -945,7 +1103,7 @@ def metrics():
         lines = ["# HELP cdq_jobs Jobs by status (all time).", "# TYPE cdq_jobs gauge"]
         for r in c.execute("SELECT status, COUNT(*) n FROM jobs GROUP BY status ORDER BY status"):
             lines.append(f'cdq_jobs{{status="{_label(r["status"])}"}} {r["n"]}')
-        lines += ["# HELP cdq_jobs_capped_total Jobs that reached their per-attempt run cap, by kind.",
+        lines += ["# HELP cdq_jobs_capped_total Jobs that reached a runtime or generation limit, by kind.",
                   "# TYPE cdq_jobs_capped_total counter"]
         for r in c.execute("SELECT kind, SUM(status='capped') n FROM jobs GROUP BY kind ORDER BY kind"):
             lines.append(f'cdq_jobs_capped_total{{kind="{_label(r["kind"])}"}} {r["n"]}')
@@ -980,6 +1138,12 @@ def main():
     s.add_argument("--wait", action="store_true")
     for name in ("get", "cancel", "tail"):
         sub.add_parser(name).add_argument("id")
+    fp = sub.add_parser("failures", help="list retained failed attempts")
+    fp.add_argument("--since", type=since_days, metavar="Nd")
+    fp.add_argument("--kind")
+    detail = sub.add_parser("failure", help="show a retained failed attempt")
+    detail.add_argument("id")
+    detail.add_argument("--attempt", type=int)
     lp = sub.add_parser("list")
     lp.add_argument("-n", type=int, default=20)
     sp = sub.add_parser("stats")
@@ -1010,10 +1174,13 @@ def main():
         max_run_s = extra.pop("max_run_s", None)
         if a.max_run_min is not None:
             max_run_s = a.max_run_min * 60
-        jid = submit(msgs, kind=a.kind, topic=a.topic if a.topic is not None else topic,
-                     priority=a.priority, deadline_s=a.deadline_min * 60,
-                     max_tokens=max_tokens if a.max_tokens is None else a.max_tokens,
-                     max_attempts=a.attempts, dedupe_key=a.dedupe, max_run_s=max_run_s, **extra)
+        try:
+            jid = submit(msgs, kind=a.kind, topic=a.topic if a.topic is not None else topic,
+                         priority=a.priority, deadline_s=a.deadline_min * 60,
+                         max_tokens=max_tokens if a.max_tokens is None else a.max_tokens,
+                         max_attempts=a.attempts, dedupe_key=a.dedupe, max_run_s=max_run_s, **extra)
+        except ValueError as exc:
+            s.error(str(exc))
         if not a.wait:
             print(jid)
             return
@@ -1028,6 +1195,16 @@ def main():
             sys.exit(f"no job {a.id}")
         job.pop("reasoning", None)
         print(json.dumps(job, indent=1))
+    elif a.cmd == "failures":
+        list_failures(a.since, a.kind)
+    elif a.cmd == "failure":
+        failure = get_failure(a.id, a.attempt)
+        if failure is None:
+            sys.exit(f"no retained failure for {a.id}")
+        print(terminal_text(f"{failure['job_id']} attempt {failure['attempt']} · "
+                            f"{failure['outcome']} · {failure['stop_reason']}"))
+        print("\nReasoning\n" + terminal_text(failure["reasoning"]))
+        print("\nContent\n" + terminal_text(failure["content"]))
     elif a.cmd == "cancel":
         cancel(a.id)
         print(json.dumps({k: get(a.id)[k] for k in ("id", "status", "cancel")}))
